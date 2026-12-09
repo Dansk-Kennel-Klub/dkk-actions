@@ -1,0 +1,112 @@
+name: Deploy to jetty (GitHub-hosted runner)
+
+# Replaces deploy-jetty.yml, which needs the self-hosted runner. Builds the .war on ubuntu-latest and deploys it with
+# OriginAS/action-deploy-jetty: opens SSH for the runner's IP in the server's security group (AWS role github-deploy
+# via OIDC), uploads the .war and runs ~/deploy-jetty on the server, which puts the previous .war back if the new one
+# does not start.
+#
+# This repo is public: server names and security groups come from the callers.
+#
+# Caller:
+#   jobs:
+#     deploy:
+#       permissions:
+#         contents: read
+#         packages: read
+#         id-token: write
+#       uses: Dansk-Kennel-Klub/dkk-actions/.github/workflows/deploy-jetty-ec2.yml@main
+#       secrets: inherit
+#       with:
+#         jdk: 21
+#         file: ./target/my-app-*.war
+#         server: <host name>
+#         securitygroup: <security group id>
+#         instance: kopi
+#         context: my-app
+
+on:
+  workflow_call:
+    inputs:
+      file:
+        description: 'The .war Maven builds; a glob must match exactly one file'
+        required: true
+        type: string
+      server:
+        description: 'Host name of the server'
+        required: true
+        type: string
+      securitygroup:
+        description: 'Security group that SSH is opened in for the runner while it deploys'
+        required: true
+        type: string
+      instance:
+        description: 'Jetty instance (/var/jetty/<instance>), also the Maven profile'
+        required: true
+        type: string
+      context:
+        description: 'Context path: the .war is installed as <context>.war'
+        required: true
+        type: string
+      jdk:
+        type: number
+        default: 11
+      goals:
+        type: string
+        default: 'clean package'
+    secrets:
+      PACKAGES_TOKEN:
+        required: true
+      ORIGIN_PACKAGES_TOKEN:
+        required: false
+      ACTIONS_SSH_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5.7.0
+        with:
+          java-version: ${{ inputs.jdk }}
+          distribution: 'corretto'
+          overwrite-settings: false
+
+      - name: Configure Maven
+        run: |
+          mkdir -p ~/.m2
+          {
+            echo "<settings><servers>"
+            echo "<server><id>github</id><username>x-access-token</username><password>\${env.GITHUB_TOKEN}</password></server>"
+            for id in github-dkk-v2 github-dkk-okonomi github-dkk-google-recaptcha github-dkk-smartsend github-dkk-jsreport github-dkk-ecvo; do
+              echo "<server><id>$id</id><username>x-access-token</username><password>\${env.PACKAGES_TOKEN}</password></server>"
+            done
+            for id in github-origin-legacy github-origin-gt-legacy github-origin-seamless-mail github-origin-seamless-email; do
+              echo "<server><id>$id</id><username>x-access-token</username><password>\${env.ORIGIN_PACKAGES_TOKEN}</password></server>"
+            done
+            echo "</servers></settings>"
+          } > ~/.m2/settings.xml
+
+      - name: Build with Maven
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+          ORIGIN_PACKAGES_TOKEN: ${{ secrets.ORIGIN_PACKAGES_TOKEN }}
+        run: mvn -B -P ${{ inputs.instance }} -Dmaven.test.skip ${{ inputs.goals }}
+
+      - name: Deploy to server
+        uses: OriginAS/action-deploy-jetty@main
+        with:
+          aws-security-group-id: ${{ inputs.securitygroup }}
+          server-host: ${{ inputs.server }}
+          server-ssh-key: ${{ secrets.ACTIONS_SSH_PRIVATE_KEY }}
+          application-file: ${{ inputs.file }}
+          application-name: ${{ inputs.context }}
+          jetty-instance: ${{ inputs.instance }}
