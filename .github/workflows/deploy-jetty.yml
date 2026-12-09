@@ -1,5 +1,7 @@
 name: Deploy to jetty
 
+# Deprecated: needs the self-hosted runner. Use deploy-jetty-ec2.yml; remove this file once no repo calls it.
+
 on:
   workflow_call:
     inputs:
