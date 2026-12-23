@@ -1,0 +1,143 @@
+name: Deploy standalone Spring Boot application
+
+# Replaces deploy-jetty-ec2.yml for applications that run on their own (systemd, java -jar). Builds the .jar/.war on
+# ubuntu-latest and deploys it with OriginAS/action-deploy-spring-boot: opens SSH for the runner's IP in the server's
+# security group (AWS role github-deploy via OIDC), uploads the file and application.yml, and restarts
+# <application>.service, which runs in /opt/<application>.
+#
+# Configuration: application-<environment>.yml in the root of the calling repo. Secrets are written as ${NAME}
+# (upper case) and replaced with the secret of the same name, repo or organisation. The deploy stops if one is missing.
+#
+# This repo is public: server names and security groups come from the callers.
+#
+# Caller:
+#   jobs:
+#     deploy:
+#       permissions:
+#         contents: read
+#         packages: read
+#         id-token: write
+#       uses: Dansk-Kennel-Klub/dkk-actions/.github/workflows/deploy-spring-boot.yml@main
+#       secrets: inherit
+#       with:
+#         file: ./target/my-app-*.war
+#         application: my-app-kopi      # prod: my-app
+#         environment: kopi
+#         server: <host name>
+#         securitygroup: <security group id>
+
+on:
+  workflow_call:
+    inputs:
+      file:
+        description: 'The .jar/.war Maven builds; a glob must match exactly one file'
+        required: true
+        type: string
+      application:
+        description: 'Name of the systemd service and of its folder in /opt'
+        required: true
+        type: string
+      environment:
+        description: 'utv, kopi, kurs or prod: selects application-<environment>.yml'
+        required: true
+        type: string
+      config-dir:
+        description: 'Folder with the application-<environment>.yml files, for repos with several applications'
+        type: string
+        default: '.'
+      server:
+        description: 'Host name of the server'
+        required: true
+        type: string
+      securitygroup:
+        description: 'Security group that SSH is opened in for the runner while it deploys'
+        required: true
+        type: string
+      user:
+        description: 'User the application runs as on the server'
+        type: string
+        default: 'nobody'
+      jdk:
+        type: number
+        default: 25
+      goals:
+        type: string
+        default: 'clean package'
+    secrets:
+      PACKAGES_TOKEN:
+        required: true
+      ORIGIN_PACKAGES_TOKEN:
+        required: false
+      ACTIONS_SSH_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Insert secrets into application.yml
+        env:
+          SECRETS: ${{ toJSON(secrets) }}
+          TEMPLATE: ${{ inputs.config-dir }}/application-${{ inputs.environment }}.yml
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          secrets = json.loads(os.environ['SECRETS'])
+          template = open(os.environ['TEMPLATE'], encoding='utf-8').read()
+          pattern = re.compile(r'\$\{([A-Z][A-Z0-9_]*)\}')
+          missing = sorted({n for n in pattern.findall(template) if not secrets.get(n)})
+          if missing:
+              sys.exit('Missing secrets: ' + ', '.join(missing))
+          # The placeholders stand in single quotes in the yml; a ' in the value is doubled
+          result = pattern.sub(lambda m: secrets[m.group(1)].replace("'", "''"), template)
+          path = os.path.join(os.environ['RUNNER_TEMP'], 'application.yml')
+          with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+              f.write(result)
+          PY
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5.7.0
+        with:
+          java-version: ${{ inputs.jdk }}
+          distribution: 'corretto'
+          overwrite-settings: false
+
+      - name: Configure Maven
+        run: |
+          mkdir -p ~/.m2
+          {
+            echo "<settings><servers>"
+            echo "<server><id>github</id><username>x-access-token</username><password>\${env.GITHUB_TOKEN}</password></server>"
+            for id in github-dkk-v2 github-dkk-okonomi github-dkk-google-recaptcha github-dkk-smartsend github-dkk-klaviyo github-dkk-jsreport github-dkk-ecvo github-nkk-tng; do
+              echo "<server><id>$id</id><username>x-access-token</username><password>\${env.PACKAGES_TOKEN}</password></server>"
+            done
+            for id in github-origin-legacy github-origin-gt-legacy github-origin-seamless-mail github-origin-seamless-email; do
+              echo "<server><id>$id</id><username>x-access-token</username><password>\${env.ORIGIN_PACKAGES_TOKEN}</password></server>"
+            done
+            echo "</servers></settings>"
+          } > ~/.m2/settings.xml
+
+      - name: Build with Maven
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+          ORIGIN_PACKAGES_TOKEN: ${{ secrets.ORIGIN_PACKAGES_TOKEN }}
+        run: mvn -B -Dmaven.test.skip ${{ inputs.goals }}
+
+      - name: Deploy to server
+        uses: OriginAS/action-deploy-spring-boot@8b563d2e30d409ec3d8ece21b23058b9a600e61a # v1.1.0
+        with:
+          aws-security-group-id: ${{ inputs.securitygroup }}
+          server-host: ${{ inputs.server }}
+          server-ssh-key: ${{ secrets.ACTIONS_SSH_PRIVATE_KEY }}
+          application-name: ${{ inputs.application }}
+          application-file: ${{ inputs.file }}
+          application-yml: ${{ runner.temp }}/application.yml
+          application-user: ${{ inputs.user }}
